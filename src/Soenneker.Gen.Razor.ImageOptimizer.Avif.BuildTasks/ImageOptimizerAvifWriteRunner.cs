@@ -106,20 +106,22 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         string destinationRoot = outputRoot ?? wwwRoot;
         var extensions = new HashSet<string>(sourceExtensions.Select(extension => "." + extension),
             StringComparer.OrdinalIgnoreCase);
+        var extensionLookup = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
         string[] sources =
             (await _fileUtil.GetAllFileNamesInDirectoryRecursively(wwwRoot, log: false, cancellationToken))
-            .Where(path => extensions.Contains(Path.GetExtension(path)))
+            .Where(path => extensionLookup.Contains(Path.GetExtension(path.AsSpan())))
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
 
         // Reserve every possible output before writing anything. A source such as
         // photo-480.png must never be overwritten by a variant of photo.png.
+        var sourcePaths = new HashSet<string>(sources, StringComparer.OrdinalIgnoreCase);
         var claimedOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (string source in sources)
         {
             string output = GetOutputPath(source, wwwRoot, outputRoot);
             foreach (string path in widths.Select(width => VariantPath(output, width)).Prepend(output))
             {
-                if (sources.Contains(path, StringComparer.OrdinalIgnoreCase))
+                if (sourcePaths.Contains(path))
                     return Fail($"Refusing to overwrite source image '{path}'.");
                 if (!claimedOutputs.TryAdd(path, source))
                     return Fail($"Output collision: '{source}' and '{claimedOutputs[path]}' both map to '{path}'.");
