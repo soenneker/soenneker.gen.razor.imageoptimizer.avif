@@ -130,8 +130,8 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
 
         Dictionary<string, AvifImageCacheEntry> previous = await ReadCache(cachePath, cancellationToken);
         var cache = new Dictionary<string, AvifImageCacheEntry>(StringComparer.OrdinalIgnoreCase);
-        int generated = 0, skipped = 0, failed = 0;
-        string settings = JsonSerializer.Serialize(options, AotJsonContext.Get<AvifEncodeOptions>()) + "|" + string.Join(",", widths) + "|" + destinationRoot +
+        int generated = 0, skipped = 0, failed = 0, cacheHits = 0;
+        string settings = "|" + JsonSerializer.Serialize(options, AotJsonContext.Get<AvifEncodeOptions>()) + "|" + string.Join(",", widths) + "|" + destinationRoot +
                           "|" + typeof(ImageOptimizerAvifWriteRunner).Assembly.GetName().Version;
 
         foreach (string source in sources)
@@ -139,17 +139,19 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                string fingerprint;
+                string hash;
                 await using (FileStream stream = _fileUtil.OpenRead(source))
-                    fingerprint = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)) + "|" +
-                                  settings;
+                    hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
 
                 if (!force && previous.TryGetValue(source, out AvifImageCacheEntry? entry) &&
-                    entry.Fingerprint == fingerprint && entry.Variants.Count > 0 && await VariantsExist(destinationRoot, entry.Variants, cancellationToken))
+                    entry.Fingerprint is { } fingerprint && fingerprint.StartsWith(hash, StringComparison.Ordinal) &&
+                    fingerprint.AsSpan(hash.Length).SequenceEqual(settings) && entry.Variants.Count > 0 &&
+                    await VariantsExist(destinationRoot, entry.Variants, cancellationToken))
                 {
                     if (warnOnSkippedWidths)
                         WarnSkippedWidths(source, entry.Variants.Max(variant => variant.Width), widths);
                     cache[source] = entry;
+                    cacheHits++;
                     skipped += entry.Variants.Count;
                     continue;
                 }
@@ -190,7 +192,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
                         $"Optimized {RelativePath(wwwRoot, source)} -> {path} ({variant.Width}x{variant.Height})");
                 }
 
-                cache[source] = new AvifImageCacheEntry(fingerprint, variants);
+                cache[source] = new AvifImageCacheEntry(hash + settings, variants);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -205,7 +207,8 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
             }
         }
 
-        await WriteJsonIfChanged(cachePath, cache, cancellationToken);
+        if (sources.Length == 0 || cacheHits != sources.Length || cacheHits != previous.Count)
+            await WriteJsonIfChanged(cachePath, cache, cancellationToken);
         Console.WriteLine(
             $"Soenneker.Gen.Razor.ImageOptimizer.Avif: {sources.Length} source(s), {generated} generated, {skipped} up-to-date, {failed} failed.");
         return 0;
