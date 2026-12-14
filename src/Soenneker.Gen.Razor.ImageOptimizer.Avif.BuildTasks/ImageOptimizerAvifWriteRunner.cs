@@ -94,12 +94,12 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
             StripMetadata = stripMetadata
         };
 
-        return await Optimize(wwwRoot, outputRoot, sourceExtensions, options, widths, cachePath, force,
+        return await Optimize(wwwRoot, outputRoot, sourceExtensions, options, widths.ToArray(), cachePath, force,
             failOnError, warnOnSkippedWidths, cancellationToken);
     }
 
     private async ValueTask<int> Optimize(string wwwRoot, string? outputRoot,
-        IReadOnlyCollection<string> sourceExtensions, AvifEncodeOptions options, SortedSet<int> widths,
+        IReadOnlyCollection<string> sourceExtensions, AvifEncodeOptions options, int[] widths,
         string cachePath, bool force, bool failOnError, bool warnOnSkippedWidths,
         CancellationToken cancellationToken)
     {
@@ -115,12 +115,13 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         // Reserve every possible output before writing anything. A source such as
         // photo-480.png must never be overwritten by a variant of photo.png.
         var sourcePaths = new HashSet<string>(sources, StringComparer.OrdinalIgnoreCase);
-        var claimedOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var claimedOutputs = new Dictionary<string, string>(sources.Length, StringComparer.OrdinalIgnoreCase);
         foreach (string source in sources)
         {
             string output = GetOutputPath(source, wwwRoot, outputRoot);
-            foreach (string path in widths.Select(width => VariantPath(output, width)).Prepend(output))
+            for (int i = -1; i < widths.Length; i++)
             {
+                string path = i < 0 ? output : VariantPath(output, widths[i]);
                 if (sourcePaths.Contains(path))
                     return Fail($"Refusing to overwrite source image '{path}'.");
                 if (!claimedOutputs.TryAdd(path, source))
@@ -129,7 +130,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         }
 
         Dictionary<string, AvifImageCacheEntry> previous = await ReadCache(cachePath, cancellationToken);
-        var cache = new Dictionary<string, AvifImageCacheEntry>(StringComparer.OrdinalIgnoreCase);
+        var cache = new Dictionary<string, AvifImageCacheEntry>(sources.Length, StringComparer.OrdinalIgnoreCase);
         int generated = 0, skipped = 0, failed = 0, cacheHits = 0;
         string settings = "|" + JsonSerializer.Serialize(options, AotJsonContext.Get<AvifEncodeOptions>()) + "|" + string.Join(",", widths) + "|" + destinationRoot +
                           "|" + typeof(ImageOptimizerAvifWriteRunner).Assembly.GetName().Version;
@@ -170,10 +171,15 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
 
                 string output = GetOutputPath(source, wwwRoot, outputRoot);
                 await _directoryUtil.Create(Path.GetDirectoryName(output)!, log: false, cancellationToken);
-                var variants = new List<AvifImageVariant>();
+                int smaller = Array.BinarySearch(widths, sourceWidth);
+                if (smaller < 0)
+                    smaller = ~smaller;
+
+                var variants = new List<AvifImageVariant>(smaller + 1);
                 // Full-size remains the unsuffixed file; equal/larger widths are not duplicated.
-                foreach (int width in widths.Where(width => width < sourceWidth).Append(sourceWidth))
+                for (int i = 0; i <= smaller; i++)
                 {
+                    int width = i == smaller ? sourceWidth : widths[i];
                     string path = width == sourceWidth ? output : VariantPath(output, width);
                     // Checked-in outputs remain authoritative even without a local cache.
                     if (!force && await _fileUtil.Exists(path, cancellationToken))
@@ -263,7 +269,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
             $"{source}: warning AVIF001: Source image is {sourceWidth}px wide; skipped requested width(s) {string.Join(", ", skippedWidths)}px to avoid upscaling. Use a larger source image or reduce ImageOptimizerAvifWidths.");
     }
 
-    private async ValueTask<bool> VariantsExist(string root, IEnumerable<AvifImageVariant> variants, CancellationToken cancellationToken)
+    private async ValueTask<bool> VariantsExist(string root, List<AvifImageVariant> variants, CancellationToken cancellationToken)
     {
         foreach (AvifImageVariant variant in variants)
         {
@@ -275,7 +281,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
     }
 
     private static string VariantPath(string output, int width) =>
-        Path.Combine(Path.GetDirectoryName(output)!, $"{Path.GetFileNameWithoutExtension(output)}-{width}.avif");
+        $"{output.AsSpan(0, output.Length - ".avif".Length)}-{width}.avif";
 
     private static string RelativePath(string root, string path) =>
         Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');
@@ -287,7 +293,9 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         {
             try
             {
-                var entries = JsonSerializer.Deserialize(await _fileUtil.Read(path, cancellationToken: cancellationToken), AotJsonContext.Get<Dictionary<string, AvifImageCacheEntry>>(JsonOptions));
+                await using FileStream stream = _fileUtil.OpenRead(path, log: false);
+                var entries = await JsonSerializer.DeserializeAsync(stream,
+                    AotJsonContext.Get<Dictionary<string, AvifImageCacheEntry>>(JsonOptions), cancellationToken);
                 if (entries is not null)
                     return new Dictionary<string, AvifImageCacheEntry>(entries, StringComparer.OrdinalIgnoreCase);
             }
@@ -322,12 +330,10 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
 
     private static string GetOutputPath(string source, string wwwRoot, string? outputRoot)
     {
-        string filename = Path.GetFileNameWithoutExtension(source) + ".avif";
         if (outputRoot is null)
-            return Path.Combine(Path.GetDirectoryName(source)!, filename);
+            return Path.ChangeExtension(source, ".avif");
 
-        string relativeDirectory = Path.GetDirectoryName(Path.GetRelativePath(wwwRoot, source)) ?? "";
-        return Path.Combine(outputRoot, relativeDirectory, filename);
+        return Path.Combine(outputRoot, Path.ChangeExtension(Path.GetRelativePath(wwwRoot, source), ".avif"));
     }
 
     private static bool TryGetRequiredPath(IReadOnlyDictionary<string, string> map, string key, string? basePath,
