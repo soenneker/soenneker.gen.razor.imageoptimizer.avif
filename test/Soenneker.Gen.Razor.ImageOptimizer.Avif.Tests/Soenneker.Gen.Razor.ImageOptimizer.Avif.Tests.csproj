@@ -9,6 +9,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <PackageReference Include="Microsoft.Net.Compilers.Toolset" Version="5.13.0" PrivateAssets="all" />
         <PackageReference Include="AwesomeAssertions" Version="9.6.0" />
         <PackageReference Include="Soenneker.Tests.Unit" Version="11.0.1504" />
         <PackageReference Include="TUnit" Version="1.94.1" />
