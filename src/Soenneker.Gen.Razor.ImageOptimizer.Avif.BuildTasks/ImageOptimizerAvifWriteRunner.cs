@@ -47,8 +47,11 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         if (outputRoot is not null)
             outputRoot = GetFullPath(outputRoot, projectDirectory!);
 
-        string[] sourceExtensions = ParseList(GetOptional(map, "--sourceExtensions") ?? "png;jpg;jpeg")
-                                    .Select(extension => extension.TrimStart('.')).ToArray();
+        string[] sourceExtensions = GetOptional(map, "--sourceExtensions") is { } configured
+            ? ParseList(configured)
+            : ["png", "jpg", "jpeg"];
+        for (int i = 0; i < sourceExtensions.Length; i++)
+            sourceExtensions[i] = sourceExtensions[i].TrimStart('.');
 
         if (!TryParseInt(GetOptional(map, "--quality"), 80, 0, 100, out int quality))
             return Fail("AVIF quality must be between 0 and 100");
@@ -104,8 +107,8 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         CancellationToken cancellationToken)
     {
         string destinationRoot = outputRoot ?? wwwRoot;
-        var extensions = new HashSet<string>(sourceExtensions.Select(extension => "." + extension),
-            StringComparer.OrdinalIgnoreCase);
+        var extensions = new HashSet<string>(sourceExtensions.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (string extension in sourceExtensions) extensions.Add("." + extension);
         var extensionLookup = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
         string[] sources =
             (await _fileUtil.GetAllFileNamesInDirectoryRecursively(wwwRoot, log: false, cancellationToken))
@@ -135,18 +138,17 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         string settings = "|" + JsonSerializer.Serialize(options, AotJsonContext.Get<AvifEncodeOptions>()) + "|" + string.Join(",", widths) + "|" + destinationRoot +
                           "|" + typeof(ImageOptimizerAvifWriteRunner).Assembly.GetName().Version;
 
+        var digest = new byte[SHA256.HashSizeInBytes];
         foreach (string source in sources)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                string hash;
                 await using (FileStream stream = _fileUtil.OpenRead(source))
-                    hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                    await SHA256.HashDataAsync(stream, digest, cancellationToken);
 
                 if (!force && previous.TryGetValue(source, out AvifImageCacheEntry? entry) &&
-                    entry.Fingerprint is { } fingerprint && fingerprint.StartsWith(hash, StringComparison.Ordinal) &&
-                    fingerprint.AsSpan(hash.Length).SequenceEqual(settings) && entry.Variants.Count > 0 &&
+                    entry.Fingerprint is { } fingerprint && MatchesFingerprint(fingerprint, digest, settings) && entry.Variants.Count > 0 &&
                     await VariantsExist(destinationRoot, entry.Variants, cancellationToken))
                 {
                     if (warnOnSkippedWidths)
@@ -198,7 +200,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
                         $"Optimized {RelativePath(wwwRoot, source)} -> {path} ({variant.Width}x{variant.Height})");
                 }
 
-                cache[source] = new AvifImageCacheEntry(hash + settings, variants);
+                cache[source] = new AvifImageCacheEntry(Convert.ToHexString(digest) + settings, variants);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -258,15 +260,24 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         }
     }
 
-    private static void WarnSkippedWidths(string source, int sourceWidth, IEnumerable<int> widths)
+    private static bool MatchesFingerprint(string fingerprint, ReadOnlySpan<byte> digest, string settings)
     {
-        int[] skippedWidths = widths.Where(width => width > sourceWidth).ToArray();
-        if (skippedWidths.Length == 0)
+        const int length = SHA256.HashSizeInBytes * 2;
+        if (fingerprint.Length != length + settings.Length) return false;
+        Span<char> hex = stackalloc char[length];
+        return Convert.TryToHexString(digest, hex, out _) && fingerprint.AsSpan(0, length).SequenceEqual(hex) &&
+               fingerprint.AsSpan(length).SequenceEqual(settings);
+    }
+
+    private static void WarnSkippedWidths(string source, int sourceWidth, int[] widths)
+    {
+        if (widths.Length == 0 || widths[^1] <= sourceWidth)
             return;
 
-        // MSBuild Exec recognizes this format as a warning, including on cached builds.
+        int first = Array.BinarySearch(widths, sourceWidth);
+        first = first < 0 ? ~first : first + 1;
         Console.WriteLine(
-            $"{source}: warning AVIF001: Source image is {sourceWidth}px wide; skipped requested width(s) {string.Join(", ", skippedWidths)}px to avoid upscaling. Use a larger source image or reduce ImageOptimizerAvifWidths.");
+            $"{source}: warning AVIF001: Source image is {sourceWidth}px wide; skipped requested width(s) {string.Join(", ", widths[first..])}px to avoid upscaling. Use a larger source image or reduce ImageOptimizerAvifWidths.");
     }
 
     private async ValueTask<bool> VariantsExist(string root, List<AvifImageVariant> variants, CancellationToken cancellationToken)
@@ -346,10 +357,11 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         return true;
     }
 
-    private static string GetFullPath(string path, string basePath) =>
-        Path.IsPathRooted(path.Trim().Trim('"'))
-            ? Path.GetFullPath(path.Trim().Trim('"'))
-            : Path.GetFullPath(Path.Combine(basePath, path.Trim().Trim('"')));
+    private static string GetFullPath(string path, string basePath)
+    {
+        path = path.Trim().Trim('"');
+        return Path.IsPathRooted(path) ? Path.GetFullPath(path) : Path.GetFullPath(Path.Combine(basePath, path));
+    }
 
     private static string[] ParseList(string value) => value.Split([';', ','],
                                                                 StringSplitOptions.RemoveEmptyEntries |
