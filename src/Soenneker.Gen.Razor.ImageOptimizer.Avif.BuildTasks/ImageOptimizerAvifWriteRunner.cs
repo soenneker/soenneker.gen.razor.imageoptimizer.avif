@@ -110,10 +110,17 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         var extensions = new HashSet<string>(sourceExtensions.Count, StringComparer.OrdinalIgnoreCase);
         foreach (string extension in sourceExtensions) extensions.Add("." + extension);
         var extensionLookup = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
-        string[] sources =
-            (await _fileUtil.GetAllFileNamesInDirectoryRecursively(wwwRoot, log: false, cancellationToken))
-            .Where(path => extensionLookup.Contains(Path.GetExtension(path.AsSpan())))
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
+        string[] files = await _fileUtil.GetAllFileNamesInDirectoryRecursively(wwwRoot, log: false, cancellationToken);
+        string[] sources = files.Where(path => extensionLookup.Contains(Path.GetExtension(path.AsSpan()))).ToArray();
+        for (int i = 1; i < sources.Length; i++)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Compare(sources[i - 1], sources[i]) <= 0)
+                continue;
+
+            // Preserve input order for paths differing only by case.
+            sources = sources.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            break;
+        }
 
         // Reserve every possible output before writing anything. A source such as
         // photo-480.png must never be overwritten by a variant of photo.png.
@@ -388,7 +395,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
 
     private static Dictionary<string, string> ParseArgs(string[] args)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, string>(args.Length / 2, StringComparer.OrdinalIgnoreCase);
         for (var index = 0; index < args.Length; index++)
         {
             if (args[index].StartsWith("--", StringComparison.Ordinal) && index + 1 < args.Length)
