@@ -47,6 +47,12 @@ public sealed class NativeExecutableTests
             File.Delete(output);
             await Run(arguments);
             if (!File.Exists(output)) throw new Exception("Native tool did not recreate a missing image.");
+
+            File.Copy(source, Path.Combine(images, "second.PNG"));
+            File.Copy(source, Path.Combine(images, "excluded.jpg"));
+            await Run([.. arguments, "--sourceExtensions", ".png;PNG"]);
+            if (!File.Exists(Path.Combine(images, "second.avif")) || File.Exists(Path.Combine(images, "excluded.avif")))
+                throw new Exception("Custom extension filtering changed.");
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -47,11 +48,13 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         if (outputRoot is not null)
             outputRoot = GetFullPath(outputRoot, projectDirectory!);
 
-        string[] sourceExtensions = GetOptional(map, "--sourceExtensions") is { } configured
-            ? ParseList(configured)
-            : ["png", "jpg", "jpeg"];
-        for (int i = 0; i < sourceExtensions.Length; i++)
-            sourceExtensions[i] = sourceExtensions[i].TrimStart('.');
+        string[]? sourceExtensions = null;
+        if (GetOptional(map, "--sourceExtensions") is { } configured)
+        {
+            sourceExtensions = ParseList(configured);
+            for (int i = 0; i < sourceExtensions.Length; i++)
+                sourceExtensions[i] = sourceExtensions[i].TrimStart('.');
+        }
 
         if (!TryParseInt(GetOptional(map, "--quality"), 80, 0, 100, out int quality))
             return Fail("AVIF quality must be between 0 and 100");
@@ -102,25 +105,13 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
     }
 
     private async ValueTask<int> Optimize(string wwwRoot, string? outputRoot,
-        IReadOnlyCollection<string> sourceExtensions, AvifEncodeOptions options, int[] widths,
+        string[]? sourceExtensions, AvifEncodeOptions options, int[] widths,
         string cachePath, bool force, bool failOnError, bool warnOnSkippedWidths,
         CancellationToken cancellationToken)
     {
         string destinationRoot = outputRoot ?? wwwRoot;
-        var extensions = new HashSet<string>(sourceExtensions.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (string extension in sourceExtensions) extensions.Add("." + extension);
-        var extensionLookup = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
         string[] files = await _fileUtil.GetAllFileNamesInDirectoryRecursively(wwwRoot, log: false, cancellationToken);
-        string[] sources = files.Where(path => extensionLookup.Contains(Path.GetExtension(path.AsSpan()))).ToArray();
-        for (int i = 1; i < sources.Length; i++)
-        {
-            if (StringComparer.OrdinalIgnoreCase.Compare(sources[i - 1], sources[i]) <= 0)
-                continue;
-
-            // Preserve input order for paths differing only by case.
-            sources = sources.Order(StringComparer.OrdinalIgnoreCase).ToArray();
-            break;
-        }
+        string[] sources = SelectSources(files, sourceExtensions);
 
         // Reserve every possible output before writing anything. A source such as
         // photo-480.png must never be overwritten by a variant of photo.png.
@@ -344,6 +335,71 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
             if ((await _fileUtil.Exists(temporary)))
                 await _fileUtil.Delete(temporary);
         }
+    }
+
+    private static string[] SelectSources(string[] files, string[]? sourceExtensions)
+    {
+        if (files.Length == 0 || sourceExtensions is { Length: 0 })
+            return [];
+
+        HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup = default;
+        if (sourceExtensions is not null)
+        {
+            var extensions = new HashSet<string>(sourceExtensions.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (string extension in sourceExtensions)
+                extensions.Add("." + extension);
+            lookup = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
+        }
+
+        int[]? rented = null;
+        Span<int> indices = files.Length <= 256 ? stackalloc int[files.Length] : (rented = ArrayPool<int>.Shared.Rent(files.Length));
+        try
+        {
+            int count = 0;
+            bool sorted = true;
+            for (int i = 0; i < files.Length; i++)
+            {
+                ReadOnlySpan<char> extension = Path.GetExtension(files[i].AsSpan());
+                if (sourceExtensions is null ? !IsDefaultExtension(extension) : !lookup.Contains(extension))
+                    continue;
+
+                if (sorted && count != 0 && StringComparer.OrdinalIgnoreCase.Compare(files[indices[count - 1]], files[i]) > 0)
+                    sorted = false;
+                indices[count++] = i;
+            }
+
+            if (count == 0)
+                return [];
+            if (sorted && count == files.Length)
+                return files;
+            if (!sorted)
+                SortIndices(indices[..count], files);
+
+            var sources = new string[count];
+            for (int i = 0; i < count; i++)
+                sources[i] = files[indices[i]];
+            return sources;
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<int>.Shared.Return(rented);
+        }
+    }
+
+    private static bool IsDefaultExtension(ReadOnlySpan<char> extension) =>
+        extension.Equals(".png", StringComparison.OrdinalIgnoreCase) ||
+        extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+        extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase);
+
+    private static void SortIndices(Span<int> indices, string[] files)
+    {
+        // Break case-insensitive ties by input position to preserve stable ordering.
+        indices.Sort((left, right) =>
+        {
+            int order = StringComparer.OrdinalIgnoreCase.Compare(files[left], files[right]);
+            return order != 0 ? order : left.CompareTo(right);
+        });
     }
 
     private static string GetOutputPath(string source, string wwwRoot, string? outputRoot)
