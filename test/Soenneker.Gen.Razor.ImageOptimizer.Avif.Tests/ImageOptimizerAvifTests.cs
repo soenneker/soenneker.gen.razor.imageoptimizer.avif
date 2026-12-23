@@ -15,6 +15,45 @@ namespace Soenneker.Gen.Razor.ImageOptimizer.Avif.Tests;
 public sealed class ImageOptimizerAvifTests
 {
     [Test]
+    public async ValueTask Parallel_sources_preserve_cache_order_and_retry_failed_images(CancellationToken cancellationToken)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        Startup.ConfigureServices(services);
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        var runner = provider.GetRequiredService<IImageOptimizerAvifWriteRunner>();
+        var vips = provider.GetRequiredService<ILibvipsUtil>();
+        string root = CreateRoot();
+        try
+        {
+            string images = Path.Combine(root, "wwwroot");
+            string source = Path.Combine(images, "first.png");
+            await vips.Run($"black \"{source}\" 32 16 --bands 3", log: false, cancellationToken: cancellationToken);
+            for (int i = 0; i < 6; i++)
+                File.Copy(source, Path.Combine(images, $"copy {i}.png"));
+            string broken = Path.Combine(images, "broken.png");
+            await File.WriteAllTextAsync(broken, "invalid image", cancellationToken);
+            string[] args = ["--projectDir", root, "--speed", "10"];
+            (await runner.Run([..args, "--failOnError", "false"], cancellationToken)).Should().Be(0);
+            Directory.GetFiles(images, "*.avif").Should().HaveCount(7);
+            string cache = Path.Combine(root, "obj", "imageoptimizer-avif", "cache.json");
+            string partial = await File.ReadAllTextAsync(cache, cancellationToken);
+            partial.Should().NotContain("broken.png");
+            (await runner.Run(args, cancellationToken)).Should().Be(1);
+            (await File.ReadAllTextAsync(cache, cancellationToken)).Should().Be(partial);
+
+            File.Copy(source, broken, overwrite: true);
+            (await runner.Run(args, cancellationToken)).Should().Be(0);
+            Directory.GetFiles(images, "*.avif").Should().HaveCount(8);
+            string complete = await File.ReadAllTextAsync(cache, cancellationToken);
+            File.Delete(cache);
+            (await runner.Run(args, cancellationToken)).Should().Be(0);
+            (await File.ReadAllTextAsync(cache, cancellationToken)).Should().Be(complete);
+        }
+        finally { DeleteRoot(root); }
+    }
+
+    [Test]
     public async ValueTask Preserves_existing_variants_without_cache_and_regenerates_only_when_forced(CancellationToken cancellationToken)
     {
         var services = new ServiceCollection();

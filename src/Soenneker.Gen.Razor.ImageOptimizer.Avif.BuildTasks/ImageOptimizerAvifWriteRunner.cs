@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,6 +16,8 @@ using Soenneker.Libvips.Util.Dtos;
 using Soenneker.Libvips.Util.Options;
 using Soenneker.Utils.Directory.Abstract;
 using Soenneker.Utils.File.Abstract;
+using Soenneker.Utils.Paths.Resources.Abstract;
+using Soenneker.Utils.Process.Abstract;
 
 namespace Soenneker.Gen.Razor.ImageOptimizer.Avif.BuildTasks;
 
@@ -27,14 +30,18 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
     private readonly ILibvipsUtil _libvipsUtil;
     private readonly IDirectoryUtil _directoryUtil;
     private readonly IFileUtil _fileUtil;
+    private readonly IResourcesPathUtil _resources;
+    private readonly IProcessUtil _process;
 
     public ImageOptimizerAvifWriteRunner(ILibavifUtil libavifUtil, ILibvipsUtil libvipsUtil,
-        IDirectoryUtil directoryUtil, IFileUtil fileUtil)
+        IDirectoryUtil directoryUtil, IFileUtil fileUtil, IResourcesPathUtil resources, IProcessUtil process)
     {
         _libavifUtil = libavifUtil ?? throw new ArgumentNullException(nameof(libavifUtil));
         _libvipsUtil = libvipsUtil ?? throw new ArgumentNullException(nameof(libvipsUtil));
         _directoryUtil = directoryUtil;
         _fileUtil = fileUtil;
+        _resources = resources;
+        _process = process;
     }
 
     public async ValueTask<int> Run(string[] args, CancellationToken cancellationToken)
@@ -131,33 +138,48 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         }
 
         Dictionary<string, AvifImageCacheEntry> previous = await ReadCache(cachePath, cancellationToken);
+        IReadOnlyDictionary<string, ImageInfo>? headers = !force && previous.Count == 0 && sources.Length >= 8
+            ? await ReadHeaders(sources.Concat(claimedOutputs.Keys.Where(File.Exists)), cancellationToken)
+            : null;
         var cache = new Dictionary<string, AvifImageCacheEntry>(sources.Length, StringComparer.OrdinalIgnoreCase);
         int generated = 0, skipped = 0, failed = 0, cacheHits = 0;
         string settings = "|" + JsonSerializer.Serialize(options, AotJsonContext.Get<AvifEncodeOptions>()) + "|" + string.Join(",", widths) + "|" + destinationRoot +
                           "|" + typeof(ImageOptimizerAvifWriteRunner).Assembly.GetName().Version;
 
-        var digest = new byte[SHA256.HashSizeInBytes];
-        foreach (string source in sources)
+        // Each metadata lookup launches vipsheader. Bound concurrent processes and keep
+        // forced re-encoding serial because the encoder already uses multiple threads.
+        var entries = new AvifImageCacheEntry?[sources.Length];
+        await Parallel.ForAsync(0, sources.Length, new ParallelOptions
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            MaxDegreeOfParallelism = force ? 1 : Math.Min(Environment.ProcessorCount, 6),
+            CancellationToken = cancellationToken
+        }, async (index, token) =>
+        {
+            if (failOnError && Volatile.Read(ref failed) != 0)
+                return;
+
+            string source = sources[index];
+            var digest = new byte[SHA256.HashSizeInBytes];
+            token.ThrowIfCancellationRequested();
             try
             {
                 await using (FileStream stream = _fileUtil.OpenRead(source))
-                    await SHA256.HashDataAsync(stream, digest, cancellationToken);
+                    await SHA256.HashDataAsync(stream, digest, token);
 
                 if (!force && previous.TryGetValue(source, out AvifImageCacheEntry? entry) &&
                     entry.Fingerprint is { } fingerprint && MatchesFingerprint(fingerprint, digest, settings) && entry.Variants.Count > 0 &&
-                    await VariantsExist(destinationRoot, entry.Variants, cancellationToken))
+                    await VariantsExist(destinationRoot, entry.Variants, token))
                 {
                     if (warnOnSkippedWidths)
                         WarnSkippedWidths(source, entry.Variants.Max(variant => variant.Width), widths);
-                    cache[source] = entry;
-                    cacheHits++;
-                    skipped += entry.Variants.Count;
-                    continue;
+                    entries[index] = entry;
+                    Interlocked.Increment(ref cacheHits);
+                    Interlocked.Add(ref skipped, entry.Variants.Count);
+                    return;
                 }
 
-                ImageInfo sourceInfo = await _libvipsUtil.Identify(source, cancellationToken);
+                ImageInfo sourceInfo = headers is not null && headers.TryGetValue(source, out ImageInfo info)
+                    ? info : await _libvipsUtil.Identify(source, token);
                 int sourceWidth = sourceInfo.Width;
                 int sourceHeight = sourceInfo.Height;
                 if (sourceInfo.TryGetMetadata("orientation", out string? orientation) &&
@@ -170,7 +192,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
                     WarnSkippedWidths(source, sourceWidth, widths);
 
                 string output = GetOutputPath(source, wwwRoot, outputRoot);
-                await _directoryUtil.Create(Path.GetDirectoryName(output)!, log: false, cancellationToken);
+                await _directoryUtil.Create(Path.GetDirectoryName(output)!, log: false, token);
                 int smaller = Array.BinarySearch(widths, sourceWidth);
                 if (smaller < 0)
                     smaller = ~smaller;
@@ -182,42 +204,107 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
                     int width = i == smaller ? sourceWidth : widths[i];
                     string path = width == sourceWidth ? output : VariantPath(output, width);
                     // Checked-in outputs remain authoritative even without a local cache.
-                    if (!force && await _fileUtil.Exists(path, cancellationToken))
+                    if (!force && await _fileUtil.Exists(path, token))
                     {
-                        ImageInfo existing = await _libvipsUtil.Identify(path, cancellationToken);
+                        ImageInfo existing = headers is not null && headers.TryGetValue(path, out info)
+                            ? info : await _libvipsUtil.Identify(path, token);
                         variants.Add(new AvifImageVariant(RelativePath(destinationRoot, path), existing.Width, existing.Height));
-                        skipped++;
+                        Interlocked.Increment(ref skipped);
                         continue;
                     }
 
                     AvifImageVariant variant = await EncodeVariant(source, path, destinationRoot, width, sourceHeight,
-                        width == sourceWidth, options, cancellationToken);
+                        width == sourceWidth, options, token);
                     variants.Add(variant);
-                    generated++;
+                    Interlocked.Increment(ref generated);
                     Console.WriteLine(
                         $"Optimized {RelativePath(wwwRoot, source)} -> {path} ({variant.Width}x{variant.Height})");
                 }
 
-                cache[source] = new AvifImageCacheEntry(Convert.ToHexString(digest) + settings, variants);
+                entries[index] = new AvifImageCacheEntry(Convert.ToHexString(digest) + settings, variants);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 throw;
             }
             catch (Exception exception)
             {
-                failed++;
+                Interlocked.Increment(ref failed);
                 await Console.Error.WriteLineAsync($"Failed to optimize '{source}' as AVIF: {exception.Message}");
-                if (failOnError)
-                    return 1;
             }
-        }
+        });
 
+        if (failOnError && failed != 0)
+            return 1;
+
+        // Publish cache entries in source order regardless of worker completion order.
+        for (int i = 0; i < entries.Length; i++)
+            if (entries[i] is { } entry)
+                cache[sources[i]] = entry;
         if (sources.Length == 0 || cacheHits != sources.Length || cacheHits != previous.Count)
             await WriteJsonIfChanged(cachePath, cache, cancellationToken);
         Console.WriteLine(
             $"Soenneker.Gen.Razor.ImageOptimizer.Avif: {sources.Length} source(s), {generated} generated, {skipped} up-to-date, {failed} failed.");
         return 0;
+    }
+
+    private async Task<IReadOnlyDictionary<string, ImageInfo>> ReadHeaders(IEnumerable<string> paths, CancellationToken token)
+    {
+        // With multiple inputs vipsheader prefixes each metadata line with its file path.
+        // A failed batch falls back to Identify so errors remain scoped to individual images.
+        string relative = OperatingSystem.IsWindows() ? "win-x64/libvips/bin/vipsheader.exe" : "linux-x64/libvips/vipsheader.sh";
+        string executable = await _resources.GetResourceFilePath(relative, token);
+        if (OperatingSystem.IsLinux())
+        {
+            // NuGet extraction may remove execute permissions from the wrapper and its binary.
+            foreach (string path in new[] { executable, Path.Join(Path.GetDirectoryName(executable), "bin", "vipsheader") })
+            {
+                UnixFileMode mode = File.GetUnixFileMode(path);
+                if ((mode & UnixFileMode.UserExecute) == 0)
+                    File.SetUnixFileMode(path, mode | UnixFileMode.UserExecute);
+            }
+        }
+        var headers = new ConcurrentDictionary<string, ImageInfo>(StringComparer.Ordinal);
+        await Parallel.ForEachAsync(paths.Chunk(32), new ParallelOptions
+        {
+            MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 4),
+            CancellationToken = token
+        }, async (batch, ct) =>
+        {
+            if (batch.Length < 2 || batch.Any(p => p.IndexOfAny(['"', '\r', '\n']) >= 0 || p.Contains(": ", StringComparison.Ordinal)))
+                return;
+            string arguments = "-a \"" + string.Join("\" \"", batch) + "\"";
+            if (arguments.Length > 30000) return;
+            List<string> lines;
+            try
+            {
+                lines = await _process.Start(executable, arguments: arguments, log: false, cancellationToken: ct);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return;
+            }
+
+            var dimensions = new Dictionary<string, ImageInfo>(StringComparer.Ordinal);
+            foreach (string line in lines)
+            {
+                int separator = line.IndexOf(": ", StringComparison.Ordinal);
+                if (separator < 0) continue;
+                string path = line[..separator];
+                ReadOnlySpan<char> field = line.AsSpan(separator + 2);
+                dimensions.TryGetValue(path, out ImageInfo current);
+                if (field.StartsWith("width: ") && int.TryParse(field[7..], out int width))
+                    dimensions[path] = current with { Width = width };
+                else if (field.StartsWith("height: ") && int.TryParse(field[8..], out int height))
+                    dimensions[path] = current with { Height = height };
+                else if (field.StartsWith("orientation: "))
+                    dimensions[path] = current with { Metadata = new Dictionary<string, string> { ["orientation"] = field[13..].ToString() } };
+            }
+            foreach (string path in batch)
+                if (dimensions.TryGetValue(path, out ImageInfo info) && info.Width > 0 && info.Height > 0)
+                    headers[path] = info;
+        });
+        return headers;
     }
 
     private async ValueTask<AvifImageVariant> EncodeVariant(string source, string output, string outputRoot, int width,
