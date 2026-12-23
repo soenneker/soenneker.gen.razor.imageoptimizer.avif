@@ -1,3 +1,7 @@
+using Soenneker.Utils.Path;
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
 using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
@@ -14,6 +18,10 @@ namespace Soenneker.Gen.Razor.ImageOptimizer.Avif.Tests;
 
 public sealed class ImageOptimizerAvifTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     public async ValueTask Parallel_sources_preserve_cache_order_and_retry_failed_images(CancellationToken cancellationToken)
     {
@@ -32,23 +40,23 @@ public sealed class ImageOptimizerAvifTests
             for (int i = 0; i < 6; i++)
                 File.Copy(source, Path.Combine(images, $"copy {i}.png"));
             string broken = Path.Combine(images, "broken.png");
-            await File.WriteAllTextAsync(broken, "invalid image", cancellationToken);
+            await _files.Write(broken, "invalid image", cancellationToken: cancellationToken);
             string[] args = ["--projectDir", root, "--speed", "10"];
             (await runner.Run([..args, "--failOnError", "false"], cancellationToken)).Should().Be(0);
             Directory.GetFiles(images, "*.avif").Should().HaveCount(7);
             string cache = Path.Combine(root, "obj", "imageoptimizer-avif", "cache.json");
-            string partial = await File.ReadAllTextAsync(cache, cancellationToken);
+            string partial = await _files.Read(cache, cancellationToken: cancellationToken);
             partial.Should().NotContain("broken.png");
             (await runner.Run(args, cancellationToken)).Should().Be(1);
-            (await File.ReadAllTextAsync(cache, cancellationToken)).Should().Be(partial);
+            (await _files.Read(cache, cancellationToken: cancellationToken)).Should().Be(partial);
 
             File.Copy(source, broken, overwrite: true);
             (await runner.Run(args, cancellationToken)).Should().Be(0);
             Directory.GetFiles(images, "*.avif").Should().HaveCount(8);
-            string complete = await File.ReadAllTextAsync(cache, cancellationToken);
-            File.Delete(cache);
+            string complete = await _files.Read(cache, cancellationToken: cancellationToken);
+            await _files.Delete(cache, cancellationToken: cancellationToken);
             (await runner.Run(args, cancellationToken)).Should().Be(0);
-            (await File.ReadAllTextAsync(cache, cancellationToken)).Should().Be(complete);
+            (await _files.Read(cache, cancellationToken: cancellationToken)).Should().Be(complete);
         }
         finally { DeleteRoot(root); }
     }
@@ -66,7 +74,7 @@ public sealed class ImageOptimizerAvifTests
         try
         {
             string images = Path.Combine(root, "wwwroot", "image folder");
-            Directory.CreateDirectory(images);
+            await _directories.Create(images, cancellationToken: cancellationToken);
             string source = Path.Combine(images, "sample.png");
             await vips.Run($"black \"{source}\" 1000 500 --bands 4", log: false, cancellationToken: cancellationToken);
             string[] args = ["--projectDir", root, "--widths", "1440;480;240;480;960", "--speed", "10", "--quality", "60"];
@@ -86,7 +94,7 @@ public sealed class ImageOptimizerAvifTests
             (await provider.GetRequiredService<IFileUtil>().GetLastModified(output, cancellationToken: cancellationToken))!.Value.UtcDateTime.Should().Be(original);
 
             // A fresh checkout has outputs but no cache; changing settings must still preserve them.
-            File.Delete(Path.Combine(root, "obj", "imageoptimizer-avif", "cache.json"));
+            await _files.Delete(Path.Combine(root, "obj", "imageoptimizer-avif", "cache.json"), cancellationToken: cancellationToken);
             args[^1] = "65";
             (await runner.Run(args, cancellationToken)).Should().Be(0);
             (await provider.GetRequiredService<IFileUtil>().GetLastModified(output, cancellationToken: cancellationToken))!.Value.UtcDateTime.Should().Be(original);

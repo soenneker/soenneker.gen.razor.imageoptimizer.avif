@@ -409,7 +409,7 @@ public sealed class ImageOptimizerAvifWriteRunner : IImageOptimizerAvifWriteRunn
         string json = JsonSerializer.Serialize(value, AotJsonContext.Get<T>(JsonOptions));
         if ((await _fileUtil.Exists(path)) && await _fileUtil.Read(path, cancellationToken: cancellationToken) == json)
             return;
-        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await _directoryUtil.Create(Path.GetDirectoryName(path)!, cancellationToken: cancellationToken);
         string temporary = path + "." + Guid.NewGuid() + ".tmp";
         try
         {
